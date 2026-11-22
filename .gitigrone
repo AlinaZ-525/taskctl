@@ -1,0 +1,9 @@
+taskctl
+test_all
+benchmark
+*.json
+*.json.tmp
+*.log
+*.o
+*.out
+.DS_Store
