@@ -10,6 +10,13 @@
 #include "../core/JobCore.h"
 #include "../codec/protocol.h"
 
+#include <chrono>
+//Текущее время в Unix-миллисекундах
+static uint64_t now_ms() {
+	using namespace std::chrono;
+	return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+}
+
 // ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ
 
 std::mutex core_mutex;
@@ -36,8 +43,8 @@ std::vector<uint8_t> encode_job(const JobNode* j) {
     write_long_string(buf, j->payload);
     buf.push_back(static_cast<uint8_t>(j->priority));
     buf.push_back(status_to_code(j->status));
-    write_u64(buf, 0); // created_at (упрощённо: 0)
-    write_u64(buf, 0); // updated_at (упрощённо: 0)
+    write_u64(buf, now_ms()); // created_at (Unix ms)
+    write_u64(buf, now_ms()); // updated_at (Unix ms)
     write_short_string(buf, j->error);
     return buf;
 }
@@ -179,25 +186,50 @@ void handle_client(int sock) {
                 else send_response(sock, h.command, h.request_id, encode_job(j));
             }
             else if (h.command == CMD_LIST) {
-                size_t off = 0;
-                uint8_t has_filter = payload[off++];
-                uint8_t filter_code = has_filter ? payload[off++] : 0;
-                std::string filter_str = has_filter ? status_to_string(filter_code) : "";
-                
-                // Собираем подходящие задания
-                std::vector<JobNode*> matched;
-                for (size_t i = 0; i < core->get_all_jobs().size(); ++i) {
-                    JobNode* j = core->get_all_jobs().get(i);
-                    if (filter_str.empty() || j->status == filter_str) matched.push_back(j);
-                }
-                std::vector<uint8_t> rp;
-                write_u32(rp, matched.size());
-                for (auto* j : matched) {
-                    auto enc = encode_job(j);
-                    rp.insert(rp.end(), enc.begin(), enc.end());
-                }
-                send_response(sock, h.command, h.request_id, rp);
-            }
+   		size_t off = 0;
+    		uint8_t has_filter = payload[off++];
+    		uint8_t filter_code = has_filter ? payload[off++] : 0;
+    		std::string filter_str = has_filter ? status_to_string(filter_code) : "";
+
+ 	    // Если после фильтра есть >= 8 байт — клиент передал limit/offset
+	    bool paginated = (off + 8 <= payload.size());
+	    uint32_t limit = 0, offset = 0;
+	    if (paginated) {
+	        limit  = read_u32(payload, off);
+	        offset = read_u32(payload, off);
+	    }
+
+	    // Порядок списка — порядок DynamicArray (порядок создания)
+	    std::vector<JobNode*> matched;
+	    auto& jobs = core->get_all_jobs();
+	    for (size_t i = 0; i < jobs.size(); ++i) {
+	        JobNode* j = jobs.get(i);
+	        if (filter_str.empty() || j->status == filter_str) matched.push_back(j);
+	    }
+
+	    std::vector<uint8_t> rp;
+	    if (paginated) {
+	        // Формат: total(u32), count(u32), count * encode_job
+	        write_u32(rp, (uint32_t)matched.size());
+	        uint32_t cnt = 0;
+	        std::vector<uint8_t> body;
+	        for (size_t i = offset; i < matched.size() && i < (size_t)offset + limit; ++i) {
+	            auto enc = encode_job(matched[i]);
+	            body.insert(body.end(), enc.begin(), enc.end());
+	            cnt++;
+	        }
+	        write_u32(rp, cnt);
+	        rp.insert(rp.end(), body.begin(), body.end());
+	    } else {
+	        // Базовый формат: count(u32), count * encode_job
+	        write_u32(rp, (uint32_t)matched.size());
+	        for (auto* j : matched) {
+	            auto enc = encode_job(j);
+	            rp.insert(rp.end(), enc.begin(), enc.end());
+	        }
+	    }
+	    send_response(sock, h.command, h.request_id, rp);
+	}
             else if (h.command == CMD_START_NEXT) {
                 // Атомарно: под мьютексом выбираем и переводим в RUNNING
                 JobNode* j = core->start_next();
